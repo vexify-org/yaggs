@@ -8,17 +8,10 @@ const path = require('path');
 
 let passed = 0;
 let failed = 0;
+const tests = [];
 
 function test(name, fn) {
-    try {
-        fn();
-        passed++;
-        if (verbose) console.log(`\u001b[32m✓ ${name}\u001b[0m`);
-    } catch (err) {
-        failed++;
-        console.log(`\u001b[31m✗ ${name}\u001b[0m`);
-        console.log(`  ${err.message}`);
-    }
+    tests.push({ name, fn });
 }
 
 function assertEqual(actual, expected, message) {
@@ -736,10 +729,190 @@ test('Regex type validation', () => {
     assertTruthy(!result.pattern.test('testing'));
 });
 
-console.log('\n' + '='.repeat(50));
-console.log(`Test Results: ${passed} passed, ${failed} failed`);
-console.log('='.repeat(50));
+// ---------- Regression tests for refactored parsing & output ----------
 
-if (failed > 0) {
-    process.exit(1);
+function capture(fn) {
+    const out = [];
+    const olog = console.log, oerr = console.error;
+    console.log = (...a) => out.push(a.join(' '));
+    console.error = (...a) => out.push(a.join(' '));
+    let ret, threw = null;
+    try { ret = fn(); } catch (e) { threw = e; }
+    console.log = olog; console.error = oerr;
+    return { out, ret, threw };
 }
+
+test('exitProcess:false constructor option prevents process.exit', () => {
+    const p = yaggs({ pkg: { version: '1.0.0' }, exitProcess: false });
+    const r = capture(() => { try { p.parse(['--version']); } catch (e) {} });
+    assertTruthy(r.out.some(x => x.includes('1.0.0')));
+    // must not have exited (execution continued below)
+    assertEqual(p.parser.exitProcess, false);
+});
+
+test('--help with exitProcess:false prints help without exiting', () => {
+    const p = yaggs({ scriptName: 'app', exitProcess: false });
+    p.option('name', { type: 'string', description: 'nm' });
+    const r = capture(() => { try { p.parse(['--help']); } catch (e) {} });
+    assertTruthy(r.out.some(x => x.includes('app')));
+});
+
+test('Validation errors are collected (non-fatal)', () => {
+    const p = yaggs({ scriptName: 'app' });
+    p.option('production', { type: 'boolean', conflicts: ['development'] });
+    p.option('development', { type: 'boolean', conflicts: ['production'] });
+    const result = p.parse(['--production', '--development']);
+    assertTruthy(result.error.includes('conflicts with'));
+    assertTruthy(Array.isArray(result.errors) && result.errors.length > 0);
+});
+
+test('negative number accepted as option value', () => {
+    const p = yaggs();
+    p.option('count', { type: 'number', alias: 'c' });
+    assertEqual(p.parse(['--count', '-5']).count, -5);
+    assertEqual(p.parse(['-c', '-3']).count, -3);
+});
+
+test('flag-like string accepted as value after known option', () => {
+    const p = yaggs();
+    p.option('msg', { type: 'string' });
+    assertEqual(p.parse(['--msg', '--weird']).msg, '--weird');
+});
+
+test('environment fallback applied when option not given', () => {
+    const p = yaggs();
+    p.option('apiKey', { type: 'string', env: 'YAGGS_ENV_FALLBACK' });
+    process.env.YAGGS_ENV_FALLBACK = 'env-fallback-value';
+    const result = p.parse([]);
+    assertEqual(result.apiKey, 'env-fallback-value');
+    delete process.env.YAGGS_ENV_FALLBACK;
+});
+
+test('environment overrides config', () => {
+    const fs = require('fs');
+    const configPath = path.join(__dirname, 'yaggs-env-config.json');
+    fs.writeFileSync(configPath, JSON.stringify({ apiKey: 'from-config' }));
+    const p = yaggs();
+    p.option('apiKey', { type: 'string', env: 'YAGGS_ENV_OVERRIDE' });
+    p.config(configPath);
+    process.env.YAGGS_ENV_OVERRIDE = 'from-env';
+    const result = p.parse([]);
+    assertEqual(result.apiKey, 'from-env');
+    fs.unlinkSync(configPath);
+    delete process.env.YAGGS_ENV_OVERRIDE;
+});
+
+test('option name case is preserved', () => {
+    const p = yaggs();
+    p.option('apiKey', { type: 'string', alias: 'k' });
+    assertEqual(p.parse(['--apiKey', 'x']).apiKey, 'x');
+    assertEqual(p.parse(['-k', 'y']).apiKey, 'y');
+});
+
+test('middleware runs exactly once in parse()', () => {
+    const p = yaggs();
+    p.option('name', { type: 'string' });
+    let n = 0;
+    p.middleware((a) => { n++; a.processed = true; });
+    const r = p.parse(['--name', 'x']);
+    assertEqual(n, 1);
+    assertEqual(r.processed, true);
+});
+
+test('middleware runs exactly once in parseAsync()', async () => {
+    const p = yaggs();
+    p.option('name', { type: 'string' });
+    let n = 0;
+    p.middleware(async (a) => { n++; a.processed = true; await new Promise(r => setTimeout(r, 2)); });
+    await p.parseAsync(['--name', 'x']);
+    assertEqual(n, 1);
+});
+
+test('middleware runs exactly once in run()', async () => {
+    const p = yaggs();
+    p.command('go', { description: 'go', handler: () => {} });
+    let n = 0;
+    p.middleware((a) => { n++; });
+    await p.run(['go']);
+    assertEqual(n, 1);
+});
+
+test('demandCommand is enforced', () => {
+    const fs = require('fs');
+    const p = yaggs({ scriptName: 'app' });
+    p.command('go', { description: 'go', handler: () => {} });
+    p.demandCommand('A command is required');
+    const result = p.parse([]);
+    assertEqual(result.error, 'A command is required');
+});
+
+test('defaultHandler runs for unmatched command', async () => {
+    const p = yaggs();
+    let called = 0;
+    p.defaultHandler(() => called++);
+    await p.run(['nope']);
+    assertEqual(called, 1);
+});
+
+test('command handler and hooks run in order', async () => {
+    const p = yaggs();
+    const order = [];
+    p.hook('beforeCommand', () => order.push('before'));
+    p.hook('afterCommand', () => order.push('after'));
+    p.command('go', {
+        description: 'go',
+        handler: () => order.push('handler')
+    });
+    await p.run(['go']);
+    assertDeepEqual(order, ['before', 'handler', 'after']);
+});
+
+test('.argv getter exposes parsed process argv', () => {
+    const p = yaggs();
+    p.option('mode', { type: 'string', default: 'prod' });
+    const a = p.argv;
+    assertEqual(a.mode, 'prod');
+});
+
+test('implies overrides default value', () => {
+    const p = yaggs();
+    p.option('production', { type: 'boolean', implies: { logLevel: 'error' } });
+    p.option('logLevel', { type: 'string', default: 'info' });
+    assertEqual(p.parse(['--production']).logLevel, 'error');
+});
+
+test('output: unified env get/set', () => {
+    const p = yaggs();
+    p.env('YAGGS_UNIFIED', 'v');
+    assertEqual(p.env('YAGGS_UNIFIED'), 'v');
+    delete process.env.YAGGS_UNIFIED;
+});
+
+test('output: formatDate composite tokens', () => {
+    const p = yaggs();
+    const d = new Date(2026, 0, 5, 9, 8, 7);
+    assertEqual(p.formatDate(d, 'YYYYMMDD'), '20260105');
+    assertEqual(p.formatDate(d, 'HHmmss'), '090807');
+});
+
+(async () => {
+    for (const { name, fn } of tests) {
+        try {
+            await fn();
+            passed++;
+            if (verbose) console.log(`\u001b[32m✓ ${name}\u001b[0m`);
+        } catch (err) {
+            failed++;
+            console.log(`\u001b[31m✗ ${name}\u001b[0m`);
+            console.log(`  ${err.message}`);
+        }
+    }
+
+    console.log('\n' + '='.repeat(50));
+    console.log(`Test Results: ${passed} passed, ${failed} failed`);
+    console.log('='.repeat(50));
+
+    if (failed > 0) {
+        process.exit(1);
+    }
+})();

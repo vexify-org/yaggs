@@ -5,9 +5,15 @@ class Yaggs {
         this.parser = new ArgumentParser(options);
         this.middlewares = [];
         this.commandHooks = {};
-        this.defaultHandler = null;
+        this._defaultHandler = null;
         this.completionFunction = null;
         this.pkg = options.pkg || null;
+
+        // Propagate exitProcess so `parse(['--help'|'--version'])` does not
+        // kill the host process when the caller disabled it.
+        if (options.exitProcess !== undefined) {
+            this.parser.exitProcess = options.exitProcess;
+        }
         
         this.parser.option('help', {
             type: 'boolean',
@@ -102,6 +108,11 @@ class Yaggs {
 
     completion(fn) {
         this.completionFunction = fn;
+        return this;
+    }
+
+    defaultHandler(fn) {
+        this._defaultHandler = fn;
         return this;
     }
 
@@ -233,12 +244,20 @@ class Yaggs {
         return this.parser.sha512(str);
     }
 
-    env(key, value) {
-        if (value !== undefined) {
-            this.parser.env(key, value);
+    env(name, value) {
+        // No value and matches nothing -> treat as getter, but prefer parser getter when option-bound
+        if (value === undefined) {
+            if (this.parser.options[name]) return this.parser.env(name);
+            return process.env[name];
+        }
+        // binding an option to an env var
+        if (this.parser.options[name]) {
+            this.parser.options[name].env = value;
             return this;
         }
-        return this.parser.env(key);
+        // otherwise set a process env var directly
+        process.env[name] = value;
+        return this;
     }
 
     getEnv(key) {
@@ -286,13 +305,6 @@ class Yaggs {
         return this;
     }
 
-    env(name, envVar) {
-        if (this.parser.options[name]) {
-            this.parser.options[name].env = envVar;
-        }
-        return this;
-    }
-
     config(filePath) {
         this.parser.loadConfig(filePath);
         return this;
@@ -300,32 +312,48 @@ class Yaggs {
 
     parse(argv = process.argv.slice(2)) {
         const result = this.parser.parse(argv);
-        
-        for (const middleware of this.middlewares) {
-            middleware(result);
-        }
-        
+
+        this._applyMiddlewares(result);
+
         if (result.help) {
             this.showHelp();
         }
-        
+
         if (result.version) {
             this.showVersion();
         }
-        
+
         return result;
     }
 
-    async parseAsync(argv = process.argv.slice(2)) {
-        const result = this.parse(argv);
-        
+    _applyMiddlewares(result) {
+        for (const middleware of this.middlewares) {
+            middleware(result);
+        }
+    }
+
+    async _applyMiddlewaresAsync(result) {
         for (const middleware of this.middlewares) {
             const middlewareResult = middleware(result);
             if (middlewareResult && typeof middlewareResult.then === 'function') {
                 await middlewareResult;
             }
         }
-        
+    }
+
+    async parseAsync(argv = process.argv.slice(2)) {
+        const result = this.parser.parse(argv);
+
+        await this._applyMiddlewaresAsync(result);
+
+        if (result.help) {
+            this.showHelp();
+        }
+
+        if (result.version) {
+            this.showVersion();
+        }
+
         return result;
     }
 
@@ -368,8 +396,8 @@ class Yaggs {
                     await hook(result);
                 }
             }
-        } else if (this.defaultHandler) {
-            await this.defaultHandler(result);
+        } else if (this._defaultHandler) {
+            await this._defaultHandler(result);
         }
         
         return result;
@@ -426,6 +454,15 @@ class Yaggs {
         }
         
         return help;
+    }
+
+    // Lazily parses process.argv once so the README-style `yaggs.option(...).argv`
+    // usage works in a CLI binary context.
+    get argv() {
+        if (this._argv === undefined) {
+            this._argv = this.parse();
+        }
+        return this._argv;
     }
 }
 

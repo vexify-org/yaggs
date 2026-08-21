@@ -1,6 +1,6 @@
 {
     "name": "@vexify-org/yaggs",
-    "version": "8.1.0",
+    "version": "8.1.1",
     "description": "A powerful CLI argument parser, better than yargs. Features: Deprecation Warnings, Subcommand Aliases, Extended Type Validators, Default Value Merge, Conflict Detection, Exclusive Groups, Interactive Prompts",
     "main": "index.js",
     "scripts": {
