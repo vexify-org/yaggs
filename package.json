@@ -31,6 +31,6 @@
   },
   "engines": {
     "node": ">=16"
-  }
+  },
   "repository": "https://github.com/vexify-org/yaggs"
 }
